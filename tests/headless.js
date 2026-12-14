@@ -938,6 +938,155 @@ function pageHelpers() {
   check(asRegular.footer === DISCLAIMER && asJr.footer === DISCLAIMER, 'both games keep the disclaimer footer');
   await page.evaluate(() => localStorage.clear());
 
+  // ===================== Grump speed =====================
+  console.log('-- grump speed');
+  await fresh();
+  const spd = await page.evaluate(() => {
+    const { CONFIG, Engine: E } = Chompers, s = E.state, PR = CONFIG.profile, steps = E.speedSteps();
+    const out = { steps: steps.map(st => st.name + 'x' + st.mult), rows: [], untouched: [] };
+    const setSpeed = i => { s.screen = 'title'; while (s.speed > i) E.handle('slower'); while (s.speed < i) E.handle('faster'); };
+    const len = PR.campaign.length;
+    for (let i = 0; i < steps.length; i++) {
+      setSpeed(i);
+      for (const L of [5, 10, len + 80]) {               // tickMult 1.0, 0.9, and the escalation floor
+        E.debug.gotoLevel(L);
+        const st = s.stage, mult = steps[i].mult;
+        const expectSpawn = st.enemies.spawnDelay / mult;
+        const spawnOk = Math.abs(s.spawnT - expectSpawn) < 1e-9;
+        s.spawnT = 1e9; E.debug.setSafe(null, null, 1e9);
+        const w = E.debug.spawn('wanderer', 0, 0), k = E.debug.spawn('stalker', PR.grid.cols - 1, 0);
+        const want = id => PR.enemyTypes[id].tickMs * st.enemies.tickMult / mult;
+        const firstOk = Math.abs(w.tickT - want('wanderer')) < 1e-9 && Math.abs(k.tickT - want('stalker')) < 1e-9;
+        w.tickT = 0.5; E.update(1);                       // one tick: next interval scheduled from now
+        const nextOk = Math.abs(w.tickT - (want('wanderer') - 0.5)) < 1e-9;
+        out.rows.push({ step: steps[i].name, L, tickMult: st.enemies.tickMult, wanderer: Math.round(want('wanderer')),
+                        ok: spawnOk && firstOk && nextOk });
+      }
+      // things speed must not touch: player steps, lockouts, safe cells
+      E.debug.gotoLevel(5); s.spawnT = 1e9;
+      const p0 = s.player.col; E.handle('left'); const moved = p0 - s.player.col === 1;
+      const m = E.mode(), j = s.cells.findIndex(c => !m.isCorrect(c.value, s.params));
+      E.debug.placePlayer(j % PR.grid.cols, Math.floor(j / PR.grid.cols)); E.handle('eat');
+      const lock = s.lockT;
+      E.debug.gotoLevel(5);
+      const safeFirst = s.safeT, safeDur = s.safeDuration;
+      out.untouched.push(moved && lock === PR.timing.wrongLock && safeFirst === PR.safeCell.firstDelay && safeDur === PR.safeCell.duration);
+    }
+    setSpeed(2);
+    return out;
+  });
+  check(spd.steps.join(' ') === 'SLOWx0.6 EASYx0.8 NORMALx1 FASTx1.25 FRANTICx1.5', `speed steps: ${spd.steps.join(' ')}`);
+  check(spd.rows.every(r => r.ok), 'Grump tick intervals and spawn delays are divided by the step multiplier, after the stage tickMult and the escalation floor: '
+        + spd.rows.filter(r => r.L === 5).map(r => `${r.step} ${r.wanderer} ms`).join(', ') + ' (Wanderer, stage 5)');
+  check(spd.untouched.every(Boolean), 'player moves, wrong-eat lockouts and safe-cell timers are the same at every speed');
+  const srcAll = fs.readFileSync(path.join(ROOT, 'chompers.html'), 'utf8');
+  const soundSrc = srcAll.slice(srcAll.indexOf(' * 4. SOUND'), srcAll.indexOf(' * 5. STORAGE'));
+  check(!/speedStep|speedSteps|\.speed\b|CONFIG\.speed|SPEED/.test(soundSrc), 'sounds never read the Grump speed');
+
+  // changing mid-stage: same Grumps, same board, new interval from the next tick
+  // (one evaluate, so no real animation frame runs between the snapshot and the change)
+  const midStage = await page.evaluate(() => {
+    const { CONFIG, Engine: E } = Chompers, s = E.state, PR = CONFIG.profile;
+    E.debug.gotoLevel(5); s.spawnT = 1e9; E.debug.setSafe(null, null, 1e9);
+    E.debug.spawn('wanderer', 0, 0); E.debug.spawn('wanderer', 5, 4);
+    T.sim(3000);
+    const snap = () => JSON.stringify({ cells: s.cells.map(c => c.value + (c.eaten ? '*' : '')), enemies: s.enemies.map(e => [e.id, e.col, e.row, e.type, e.tickT]),
+                                        level: s.level, remaining: s.remaining, spawnT: s.spawnT, screen: s.screen });
+    s.enemies[0].tickT = 0.5;
+    const before = snap();
+    E.handle('faster');                                     // what + / ] send: NORMAL -> FAST, mid-stage
+    const same = snap() === before;
+    E.update(1);
+    const fast = PR.enemyTypes.wanderer.tickMs * s.enemyCfg.tickMult / 1.25;
+    return { speed: E.speedStep().name, same, next: s.enemies[0].tickT, expect: 0.5 - 1 + fast };
+  });
+  check(midStage.speed === 'FAST' && midStage.same,
+        'changing speed mid-stage keeps every Grump (position, timer), the board, the stage and the spawn timer');
+  check(Math.abs(midStage.next - midStage.expect) < 1e-9, `the change takes effect on the Grump's next tick (next interval ${Math.round(midStage.expect + 0.5)} ms at FAST)`);
+  await page.waitForTimeout(50);                          // still FAST, still playing: the key checks start here
+
+  // keys on title, pause and play; ignored on other screens
+  const keyRun = [];
+  const sp = () => page.evaluate(() => Chompers.Engine.speedStep().name);
+  await page.keyboard.press('Escape');                    // pause
+  await page.keyboard.press('Minus'); keyRun.push('pause - ' + await sp());
+  await page.keyboard.press('BracketLeft'); keyRun.push('pause [ ' + await sp());
+  await page.keyboard.press('Escape');                    // resume
+  await page.keyboard.press('BracketRight'); keyRun.push('play ] ' + await sp());
+  await page.evaluate(() => { Chompers.Engine.state.screen = 'title'; });
+  await page.keyboard.press('NumpadAdd'); keyRun.push('title + ' + await sp());
+  for (let k = 0; k < 6; k++) await page.keyboard.press('Equal');
+  keyRun.push('title ++++++ ' + await sp());
+  for (let k = 0; k < 6; k++) await page.keyboard.press('Minus');
+  keyRun.push('title ------ ' + await sp());
+  check(keyRun.join(' | ') === 'pause - NORMAL | pause [ EASY | play ] NORMAL | title + FAST | title ++++++ FRANTIC | title ------ SLOW',
+        `- / + and [ / ] work on pause, play and title, and stop at the ends (${keyRun.join(' | ')})`);
+  await shot('24-title-speed');
+
+  // persisted per game
+  await page.keyboard.press('Equal'); await page.keyboard.press('Equal');   // SLOW -> NORMAL
+  await page.keyboard.press('Equal');                                         // FAST
+  await page.waitForTimeout(100);                                             // the next frame saves it
+  await reload();
+  const persisted = await page.evaluate(() => ({ step: Chompers.Engine.speedStep().name, saved: JSON.parse(localStorage.getItem('chompers.v1')).speed }));
+  await page.goto(URL + '?game=jr'); await page.waitForTimeout(150);
+  const jrDefault = await page.evaluate(() => ({ step: Chompers.Engine.speedStep().name, view: Chompers.Engine.state.hiscoreView }));
+  await page.keyboard.press('Minus');                                         // jr: EASY -> SLOW
+  await page.waitForTimeout(100);
+  await page.goto(URL + '?game=jr'); await page.waitForTimeout(150);
+  const jrSaved = await page.evaluate(() => Chompers.Engine.speedStep().name);
+  await page.goto(URL); await page.waitForTimeout(150);
+  const regularAgain = await page.evaluate(() => Chompers.Engine.speedStep().name);
+  check(persisted.step === 'FAST' && persisted.saved === 'FAST', 'speed is saved and restored after a reload (FAST)');
+  check(jrDefault.step === 'EASY' && jrDefault.view === 'assisted', 'Chompers Jr starts at EASY (its profile default) and shows its assisted table');
+  check(jrSaved === 'SLOW' && regularAgain === 'FAST', 'each game keeps its own speed (jr SLOW, regular still FAST)');
+
+  // high-score routing by speed
+  await fresh();
+  const routed = await page.evaluate(() => {
+    const { CONFIG, Engine: E } = Chompers, s = E.state, PR = CONFIG.profile;
+    const setSpeed = name => { const i = E.speedSteps().findIndex(st => st.name === name); while (s.speed > i) E.handle('slower'); while (s.speed < i) E.handle('faster'); };
+    const play = (startSpeed, midSpeed, endSpeed, score) => {
+      s.screen = 'title'; setSpeed(startSpeed);
+      E.debug.gotoLevel(1); s.spawnT = 1e9;
+      if (midSpeed) { setSpeed(midSpeed); setSpeed(endSpeed); }
+      s.score = score; s.lives = 1;
+      const m = E.mode(), i = s.cells.findIndex(c => !m.isCorrect(c.value, s.params));
+      E.debug.placePlayer(i % PR.grid.cols, Math.floor(i / PR.grid.cols)); E.handle('eat');
+      T.sim(PR.timing.wrongLock + PR.timing.gameOverGuard + 100);
+      const where = s.screen;
+      E.handle('confirm');                                  // save the initials
+      return { where, view: s.hiscoreView, entry: s.newEntry };
+    };
+    const a = play('SLOW', null, null, 100);
+    const b = play('FAST', null, null, 200);
+    const c = play('NORMAL', 'EASY', 'NORMAL', 300);       // dipped to EASY mid-game
+    const d = play('NORMAL', null, null, 50);
+    const tag = l => l.map(e => `${e.score}:${e.speed}`).join(' ');
+    return { a, b, c, d, main: tag(s.hiscores.campaign), assisted: tag(s.hiscoresAssisted.campaign),
+             tags: E.speedSteps().map(st => E.speedTag(st.name)).join(' '),
+             old: E.Hiscores.sanitize({ campaign: [{ name: 'OLD', score: 9, stage: 1 }] }, PR.menu, 5).campaign[0].speed };
+  });
+  check(routed.main === '200:FAST 50:NORMAL' && routed.assisted === '300:EASY 100:SLOW',
+        `scores at NORMAL and above go to the main table (${routed.main}), SLOW/EASY to the assisted one (${routed.assisted})`);
+  check(routed.c.entry.assisted && routed.c.view === 'assisted' && routed.b.view === 'main',
+        'a game that dipped to EASY counts as assisted (slowest step played), and game over shows the table it went into');
+  check(routed.tags === 'SL EZ NM FA FR' && routed.old === 'NORMAL', `entries record their step, shown as tags (${routed.tags}); older entries read as NORMAL`);
+  await page.keyboard.press('ArrowRight');                  // toggle the game-over table
+  const toggled = await page.evaluate(() => Chompers.Engine.state.hiscoreView);
+  await shot('25-gameover-assisted-toggle');
+  check(toggled === 'assisted', 'Left/Right toggles the main / assisted table (game over: main -> assisted)');
+
+  // HUD: name flash after a change, then a small tag when not NORMAL
+  await page.evaluate(() => { Chompers.Engine.state.screen = 'title'; Chompers.Engine.handle('slower'); Chompers.Engine.debug.gotoLevel(3); });
+  await page.waitForTimeout(80);
+  await shot('26-hud-speed-flash');
+  await page.waitForTimeout(1600);
+  await shot('27-hud-speed-tag');
+  await page.keyboard.press('Escape'); await page.waitForTimeout(60);
+  await shot('28-pause-speed');
+  await page.evaluate(() => localStorage.clear());
+
   // ===================== Chompers Jr =====================
   console.log('-- chompers jr');
   const JR = URL + '?game=jr';
@@ -1114,13 +1263,15 @@ function pageHelpers() {
   await page.waitForTimeout(50);
   await shot('22-jr-name');
   await page.keyboard.press('Space'); await page.waitForTimeout(60);
-  const e3 = await page.evaluate(() => ({ screen: Chompers.Engine.state.screen, top: Chompers.Engine.state.hiscores.campaign[0],
+  // Jr starts at EASY speed, so its scores go to the assisted table
+  const e3 = await page.evaluate(() => ({ screen: Chompers.Engine.state.screen, top: Chompers.Engine.state.hiscoresAssisted.campaign[0],
+    main: Chompers.Engine.state.hiscores.campaign.length,
     keys: Object.keys(localStorage).sort(), saved: JSON.parse(localStorage.getItem('chompersjr.v1')) }));
   check(e0.screen === 'entername' && e0.name === 'YOU' && e1 === 'ACE' && e2 === 'ZIP',
         `jr name entry: starts on "YOU", arrows step through presets (YOU -> ${e1}, back past YOU to ${e2})`);
-  check(e3.screen === 'gameover' && e3.top && e3.top.name === 'ZIP' && e3.saved.hiscores.campaign[0].name === 'ZIP'
-        && JSON.stringify(e3.keys) === '["chompersjr.v1"]',
-        'jr: chosen preset saved to the top-5 table under chompersjr.v1 only');
+  check(e3.screen === 'gameover' && e3.top && e3.top.name === 'ZIP' && e3.top.speed === 'EASY' && e3.main === 0
+        && e3.saved.hiscoresAssisted.campaign[0].name === 'ZIP' && JSON.stringify(e3.keys) === '["chompersjr.v1"]',
+        'jr: chosen preset saved (at EASY, so in the assisted top-5) under chompersjr.v1 only');
 
   const jrTracks = await page.evaluate(() => {
     const { CONFIG, Engine: E } = Chompers, bad = [];
@@ -1343,6 +1494,35 @@ function pageHelpers() {
   check(pinch.scale === 1 && pinch.scrollX === 0 && pinch.scrollY === 0 && /user-scalable=no/.test(pinch.viewport) && /viewport-fit=cover/.test(pinch.viewport)
         && pinch.touchAction.every(a => a === 'none'), 'no zoom or scroll: scale 1, scroll 0, viewport meta and touch-action: none');
 
+  // Grump speed by tap: pause row and title row arrows, table toggle
+  const speedRowAt = (p2, y) => p2.evaluate(y => {
+    // same geometry as RENDER's speed row: arrows sit either side of a 41 px name slot
+    const { CONFIG, Render } = Chompers, label = CONFIG.theme.grumpName + ' speed';
+    const tw = label.length * 6 - 1, total = tw + 8 + 5 + 6 + 41 + 6 + 5, x0 = Math.round(160 - total / 2), lx = x0 + tw + 8;
+    return { left: lx + 2, right: lx + 11 + 41 + 6 + 2, y: y + 3 };
+  }, y);
+  await p.evaluate(() => { Chompers.Engine.debug.gotoLevel(1); });
+  await p.tap('#btn-pause');
+  let r = await speedRowAt(p, 116);
+  await tapAt(p, r.right, r.y);
+  const sp1 = await p.evaluate(() => ({ step: Chompers.Engine.speedStep().name, screen: Chompers.Engine.state.screen }));
+  await tapAt(p, r.left, r.y); await tapAt(p, r.left, r.y);
+  const sp2 = await p.evaluate(() => Chompers.Engine.speedStep().name);
+  await tapAt(p, 160, 40);                                   // anywhere else: resume
+  const sp3 = await p.evaluate(() => Chompers.Engine.state.screen);
+  await p.evaluate(() => { Chompers.Engine.state.screen = 'title'; });
+  const titleY = await p.evaluate(() => Chompers.CONFIG.theme.titleLayout.speedY);
+  r = await speedRowAt(p, titleY);
+  await tapAt(p, r.right, r.y);
+  const sp4 = await p.evaluate(() => ({ step: Chompers.Engine.speedStep().name, view: Chompers.Engine.state.hiscoreView, screen: Chompers.Engine.state.screen }));
+  await tapAt(p, 254, 92);                                   // the table header
+  const sp5 = await p.evaluate(() => Chompers.Engine.state.hiscoreView);
+  check(sp1.step === 'FAST' && sp1.screen === 'paused' && sp2 === 'EASY' && sp3 === 'playing',
+        'touch: pause-screen speed arrows change the speed without resuming; a tap elsewhere resumes');
+  check(sp4.step === 'NORMAL' && sp4.screen === 'title' && sp4.view === 'main' && sp5 === 'assisted',
+        'touch: title speed arrows change the speed; tapping the high-score table toggles main / assisted');
+  await p.evaluate(() => localStorage.clear());
+
   // name entry, game over by tap
   await p.evaluate(() => {
     const { CONFIG, Engine: E } = Chompers, s = E.state;
@@ -1485,7 +1665,7 @@ function pageHelpers() {
   await jtap(160, 68);                         // up arrow over the name
   const jName = await jp.evaluate(() => Chompers.Engine.state.entry.initials.join(''));
   await jtap(160, 167);                        // SAVE
-  const jSaved = await jp.evaluate(() => ({ screen: Chompers.Engine.state.screen, top: Chompers.Engine.state.hiscores.campaign[0] }));
+  const jSaved = await jp.evaluate(() => ({ screen: Chompers.Engine.state.screen, top: Chompers.Engine.state.hiscoresAssisted.campaign[0] }));
   check(jName === 'ACE' && jSaved.screen === 'gameover' && jSaved.top.name === 'ACE', 'jr touch: tap the arrow to pick a preset name, tap SAVE');
   await J.close();
 
